@@ -521,6 +521,12 @@ def wait_for_local_db_ready(proj: ProjectInfo, timeout_sec: int = 60) -> bool:
     return False
 
 
+def _resync_guardrail_hint(proj_name: str) -> str:
+    return (
+        f"• Use [bold magenta]devclone resync {proj_name}[/bold magenta] if you intentionally want to overwrite local files, Git branches, and DB from the remote device."
+    )
+
+
 def setup_project(
     proj: ProjectInfo,
     no_start: bool = False,
@@ -545,7 +551,8 @@ def setup_project(
                 f"To protect your local work, [bold]devclone setup[/bold] never overwrites an installed project.\n"
                 f"• Use [bold green]git pull / git push[/bold green] for code changes.\n"
                 f"• Use [bold yellow]devclone diff {proj.name}[/bold yellow] to inspect non-Git differences (.env, DB, uploads).\n"
-                f"• Use [bold magenta]devclone pull-db {proj.name}[/bold magenta] or [bold magenta]devclone pull-env {proj.name}[/bold magenta] if you specifically need to refresh non-code state.",
+                f"• Use [bold magenta]devclone pull-db {proj.name}[/bold magenta] or [bold magenta]devclone pull-env {proj.name}[/bold magenta] if you specifically need to refresh non-code state.\n"
+                f"{_resync_guardrail_hint(proj.name)}",
                 title="Guardrail Active",
                 border_style="red",
             )
@@ -766,6 +773,238 @@ def setup_project(
             f"• Endpoints:  {', '.join(dict.fromkeys(urls)) if urls else 'N/A'}\n"
             f"• Next Steps: Use [bold]git[/bold] for code changes, and [bold]devclone diff {proj.name}[/bold] to check non-Git differences.",
             title="Setup Complete",
+            border_style="green",
+        )
+    )
+    return True
+
+
+def resync_project(
+    proj: ProjectInfo,
+    no_start: bool = False,
+    include_archives: bool = False,
+    force_sql_dump: bool = False,
+    with_tunnel: bool = False,
+    auto_yes: bool = False,
+) -> bool:
+    """
+    Full overwrite resync of an already-installed project from the remote device to this device:
+    files, full .git repository (all branches & uncommitted changes), .env, Docker volumes/DB,
+    and pre-built/matching images. Keeps local `.idea/` untouched.
+    Strictly read-only on the remote device.
+    """
+    if not proj.installed_locally:
+        console.print(
+            f"[red]Project '{proj.name}' is not installed yet. Use `devclone setup {proj.name}` first.[/red]"
+        )
+        return False
+
+    console.print(
+        Panel(
+            f"[bold yellow]Full Resync (Overwrite Local State):[/bold yellow] [bold white]{proj.name}[/bold white]\n\n"
+            f"• Remote Source:  {REMOTE_HOST}:{proj.remote_path} ({proj.size_human})\n"
+            f"• Local Target:   {proj.local_path}\n"
+            f"• Will Overwrite: Project files, .git (all branches), .env, uploads, and DB/volumes\n"
+            f"• Preserved:      .idea/ (local IDE settings)\n"
+            f"• Remote Safety:  100% read-only on the remote device",
+            title="devclone Full Resync",
+            border_style="yellow",
+        )
+    )
+
+    if not auto_yes and not Confirm.ask(
+        f"Overwrite local files, Git branches, and database for [bold cyan]{proj.name}[/bold cyan] with the remote device state?",
+        default=False,
+    ):
+        console.print("[dim]Resync cancelled.[/dim]")
+        return False
+
+    # 1. Stop any running local containers for this project before replacing files & DB volumes
+    local_conts = [
+        c for c in get_local_docker_containers()
+        if (c.working_dir == str(proj.local_path) or c.compose_project in (proj.name, proj.compose_project_name))
+    ]
+    running_local = [c.name for c in local_conts if c.state == "running"]
+    if running_local:
+        console.print(f"\n[dim]Stopping local container(s) {', '.join(running_local)} before resync...[/dim]")
+        subprocess.run(["docker", "stop"] + running_local, check=False)
+
+    # 2. Mirror files + .git repo (--delete, preserving .idea/)
+    console.print(f"\n[bold cyan][1/4] Resyncing project files & Git repo ({proj.size_human})...[/bold cyan]")
+    proj.local_path.mkdir(parents=True, exist_ok=True)
+
+    rsync_cmd = [
+        "rsync",
+        "-az",
+        "--delete",
+        "--info=progress2",
+        "--exclude=/.idea/",
+    ] + rsync_ssh_option()
+
+    skipped_archives: List[Dict[str, object]] = []
+    if not include_archives and proj.large_archives:
+        for arch in proj.large_archives:
+            rsync_cmd.extend(["--exclude", f"/{arch['name']}"])
+            skipped_archives.append(arch)
+
+    if proj.db_config and proj.db_config.bind_mount_dir:
+        bm_clean = proj.db_config.bind_mount_dir.lstrip("./")
+        rsync_cmd.extend(["--exclude", f"/{bm_clean}/"])
+
+    rsync_cmd.extend([
+        f"{REMOTE_HOST}:{proj.remote_path.rstrip('/')}/",
+        f"{str(proj.local_path).rstrip('/')}/",
+    ])
+
+    rsync_res = subprocess.run(rsync_cmd)
+    if rsync_res.returncode not in (0, 23):
+        raise RuntimeError(f"rsync failed with exit code {rsync_res.returncode}")
+
+    if skipped_archives:
+        saved_bytes = sum(int(a["size_bytes"]) for a in skipped_archives)
+        names = ", ".join(str(a["name"]) for a in skipped_archives)
+        console.print(
+            f"[dim]  ↳ Skipped redundant archive file(s): {names} (saved {format_bytes(saved_bytes)}; pass --include-archives to copy)[/dim]"
+        )
+    console.print("[green]✓ Project files and Git repository resynced[/green]")
+
+    # 3. Clone Docker volumes & database (100% read-only on remote device)
+    cloned_volumes: List[str] = []
+    live_dump_file: Optional[Path] = None
+
+    if proj.has_docker:
+        console.print("\n[bold cyan][2/4] Refreshing Docker volumes & database (read-only on remote device)...[/bold cyan]")
+        for vol in proj.volumes:
+            is_db_vol = bool(proj.db_config and proj.db_config.volume_name == vol.name)
+            db_is_running_remote = bool(
+                is_db_vol and proj.db_config and proj.db_config.state == "running"
+            )
+
+            if is_db_vol and (db_is_running_remote or force_sql_dump) and proj.db_config and proj.db_config.state == "running":
+                tmp_fd, tmp_path = tempfile.mkstemp(suffix=f"_{proj.name}.sql.gz", prefix="devclone_dump_")
+                os.close(tmp_fd)
+                live_dump_file = Path(tmp_path)
+                with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), TimeElapsedColumn(), console=console) as progress:
+                    progress.add_task(
+                        description=f"Streaming live mysqldump from running remote container [bold]{proj.db_config.container_name}[/bold]...",
+                        total=None,
+                    )
+                    stream_live_mysqldump_readonly(proj, live_dump_file)
+                console.print(
+                    f"[green]✓ Streamed live database dump ({format_bytes(live_dump_file.stat().st_size)} compressed)[/green]"
+                )
+            else:
+                label = (
+                    f"Database '{proj.db_config.database}' (volume {vol.name}, {vol.size_human})"
+                    if (is_db_vol and proj.db_config)
+                    else f"volume {vol.name} ({vol.size_human})"
+                )
+                with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), TimeElapsedColumn(), console=console) as progress:
+                    progress.add_task(
+                        description=f"Cloning [bold]{label}[/bold] from remote device...",
+                        total=None,
+                    )
+                    clone_volume_readonly(vol, proj.compose_project_name)
+                cloned_volumes.append(vol.name)
+                console.print(f"[green]✓ Cloned {label}[/green]")
+
+        if proj.db_config and proj.db_config.bind_mount_dir:
+            bm_rel = proj.db_config.bind_mount_dir.lstrip("./")
+            remote_bm = f"{proj.remote_path.rstrip('/')}/{bm_rel}"
+            local_bm = proj.local_path / bm_rel
+            with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), TimeElapsedColumn(), console=console) as progress:
+                progress.add_task(
+                    description=f"Cloning bind-mounted DB directory [bold]{bm_rel}[/bold] via read-only mount...",
+                    total=None,
+                )
+                clone_bind_mount_readonly(remote_bm, local_bm)
+            cloned_volumes.append(f"bind:{bm_rel}")
+            console.print(f"[green]✓ Cloned bind-mounted DB directory {bm_rel}[/green]")
+    else:
+        console.print("\n[dim][2/4] Non-Docker project — no Docker volumes to refresh.[/dim]")
+
+    # 4. Local Environment & /etc/hosts
+    console.print("\n[bold cyan][3/4] Checking local environment configuration...[/bold cyan]")
+    if proj.has_docker and "Sail" in proj.stack:
+        added_vars = ensure_sail_env_defaults(proj.local_path / ".env")
+        if added_vars:
+            console.print(f"[green]✓ Added {', '.join(added_vars)} to local .env for Sail compatibility[/green]")
+    if proj.local_domains:
+        ensure_hosts_entries(proj.local_domains, auto_yes=auto_yes)
+    else:
+        console.print("[green]✓ No custom /etc/hosts domains required[/green]")
+
+    # 5. Start Docker containers (if requested)
+    if proj.has_docker and not no_start and proj.compose_file:
+        console.print("\n[bold cyan][4/4] Syncing images & starting Docker containers...[/bold cyan]")
+        needed_ports = extract_needed_host_ports(proj, include_tunnel=with_tunnel)
+        conflicts = find_local_port_conflicts(needed_ports)
+        if conflicts:
+            console.print("\n[yellow]Port conflicts detected with currently running containers:[/yellow]")
+            for port, svc, cont in conflicts:
+                console.print(f"  • Port [bold]{port}[/bold] (needed by [cyan]{svc}[/cyan]) is in use by [bold]{cont.name}[/bold] ({cont.compose_project})")
+            if auto_yes or Confirm.ask("Stop those conflicting local containers before starting this project?", default=True):
+                to_stop = sorted({c.name for _, _, c in conflicts})
+                subprocess.run(["docker", "stop"] + to_stop, check=False)
+                console.print(f"[green]✓ Stopped {', '.join(to_stop)}[/green]")
+
+        services_dict = (proj.compose_data or {}).get("services") or {}
+        service_names = list(services_dict.keys())
+        if proj.has_tunnel and not with_tunnel and "tunnel" in service_names:
+            service_names = [s for s in service_names if s != "tunnel"]
+            console.print("[dim]  ↳ Skipping 'tunnel' (cloudflared) service (pass --with-tunnel to include)[/dim]")
+
+        images_ready = sync_custom_built_images_from_desktop(proj, include_tunnel=with_tunnel)
+        build_flag = "--no-build" if images_ready else "--build"
+        up_cmd = ["docker", "compose", "-f", proj.compose_file, "up", "-d", build_flag] + service_names
+        up_res = subprocess.run(up_cmd, cwd=str(proj.local_path))
+        if up_res.returncode != 0 and build_flag == "--no-build":
+            console.print("[dim]  ↳ Retrying with `docker compose up -d --build`...[/dim]")
+            up_res = subprocess.run(
+                ["docker", "compose", "-f", proj.compose_file, "up", "-d", "--build"] + service_names,
+                cwd=str(proj.local_path),
+            )
+        if up_res.returncode != 0:
+            console.print("[yellow]! `docker compose up -d` returned a warning/error; checking container states...[/yellow]")
+
+        if proj.db_config:
+            with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), TimeElapsedColumn(), console=console) as progress:
+                progress.add_task(
+                    description=f"Waiting for local database service ({proj.db_config.service_name}) to be ready...",
+                    total=None,
+                )
+                db_ready = wait_for_local_db_ready(proj, timeout_sec=60)
+            if db_ready:
+                console.print(f"[green]✓ Database service ({proj.db_config.service_name}) is Up and ready[/green]")
+
+        if live_dump_file and live_dump_file.exists():
+            with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), TimeElapsedColumn(), console=console) as progress:
+                progress.add_task(
+                    description="Importing live SQL dump into local database container...",
+                    total=None,
+                )
+                import_sql_dump_to_local(proj, live_dump_file)
+            live_dump_file.unlink(missing_ok=True)
+            console.print("[green]✓ Imported live SQL dump into local database[/green]")
+    else:
+        console.print("\n[dim][4/4] Container startup skipped (--no-start or standalone project).[/dim]")
+
+    ports_summary = [f"{svc}:{p}" for svc, p in proj.host_ports.items()]
+    mark_project_installed(
+        project_name=proj.name,
+        stack=proj.stack,
+        volumes_cloned=cloned_volumes,
+        local_domains=proj.local_domains,
+        ports=ports_summary,
+        git_commit=proj.git_commit,
+    )
+
+    console.print(
+        Panel(
+            f"[bold green]✓ Project '{proj.name}' has been fully resynced from the remote device![/bold green]\n\n"
+            f"• Local Path: [bold]{proj.local_path}[/bold]\n"
+            f"• Verify:     Run [bold]devclone diff {proj.name}[/bold] to confirm everything matches.",
+            title="Resync Complete",
             border_style="green",
         )
     )

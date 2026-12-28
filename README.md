@@ -86,6 +86,7 @@ devclone
 | `devclone list` | List all projects on the remote device and their local status |
 | `devclone list --docker` | List only Docker Compose projects |
 | `devclone setup <project>` | Clone a project (files + DB/volumes + images + `/etc/hosts` + start) |
+| `devclone resync <project>` | Full overwrite resync of an installed project (files, all Git branches, `.env`, DB/volumes) |
 | `devclone diff <project>` | Compare `.env`, database schema/rows/migrations, and uploads between devices |
 | `devclone pull-db <project>` | Refresh **only** the database from the remote device (leaves code untouched) |
 | `devclone pull-env <project>` | Interactively merge missing or updated `.env` variables |
@@ -141,6 +142,10 @@ devclone pull-env my-app
 
 # Copy any new uploaded files (wp-content/uploads, storage/app/public)
 devclone pull-uploads my-app
+
+# Or intentionally overwrite local files, all Git branches, .env, and DB from the remote device
+# (keeps local .idea/ intact; prompts for confirmation unless -y is passed)
+devclone resync my-app
 ```
 
 ---

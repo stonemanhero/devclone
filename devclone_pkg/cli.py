@@ -21,7 +21,7 @@ from .config import (
 )
 from .diff_engine import pull_env_interactive, run_diff
 from .discovery import ProjectInfo, discover_projects
-from .setup_flow import pull_db_only, pull_uploads_only, setup_project
+from .setup_flow import pull_db_only, pull_uploads_only, resync_project, setup_project
 from .tui import select_project_interactive
 
 console = Console()
@@ -239,6 +239,61 @@ def cmd_diff(project_name: Optional[str], all_installed: bool, show_secrets: boo
     )
     if target:
         run_diff(target, show_secrets=show_secrets)
+
+
+@cli.command("resync")
+@click.argument("project_name", required=False)
+@click.option("--no-start", is_flag=True, help="Sync files, Git repo, and volumes without starting containers.")
+@click.option("--include-archives", is_flag=True, help="Include large redundant .zip/.tar.gz backup archives.")
+@click.option("--sql-dump", "force_sql_dump", is_flag=True, help="Force SQL dump when remote DB is running.")
+@click.option("--with-tunnel", is_flag=True, help="Also start cloudflared tunnel container if present.")
+@click.option("-y", "--yes", "auto_yes", is_flag=True, help="Automatic yes to confirmation prompts.")
+def cmd_resync(
+    project_name: Optional[str],
+    no_start: bool,
+    include_archives: bool,
+    force_sql_dump: bool,
+    with_tunnel: bool,
+    auto_yes: bool,
+) -> None:
+    """
+    Full overwrite resync of an already-installed project (files, all Git branches, .env, DB/volumes).
+    Preserves local `.idea/` directory and keeps the remote device 100% read-only.
+    """
+    projects = fetch_all_projects()
+    by_name = {p.name: p for p in projects}
+
+    if project_name:
+        if project_name not in by_name:
+            console.print(f"[bold red]Error:[/bold red] Project '{project_name}' not found on remote device.")
+            sys.exit(1)
+        target = by_name[project_name]
+    else:
+        installed = [p for p in projects if p.installed_locally]
+        if not installed:
+            console.print(
+                "[yellow]No projects are installed locally yet. Run `devclone setup` first![/yellow]"
+            )
+            return
+        target = select_project_interactive(
+            installed,
+            title="Select an installed project to FULL RESYNC (overwrites local files, Git & DB)",
+            only_available=False,
+        )
+        if not target:
+            console.print("[dim]No project selected.[/dim]")
+            return
+
+    ok = resync_project(
+        target,
+        no_start=no_start,
+        include_archives=include_archives,
+        force_sql_dump=force_sql_dump,
+        with_tunnel=with_tunnel,
+        auto_yes=auto_yes,
+    )
+    if not ok:
+        sys.exit(1)
 
 
 @cli.command("pull-db")
